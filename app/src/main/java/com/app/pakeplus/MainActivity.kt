@@ -98,6 +98,14 @@ class MainActivity : AppCompatActivity() {
     /** 仅当 app.json 中 callPhone 为 true 才允许跳转拨号器 */
     private var allowCallPhoneFromConfig: Boolean = false
 
+
+    // ---- 自动更新 ----
+    private var updateDialog: android.app.AlertDialog? = null
+    private var updateProgress: android.app.ProgressDialog? = null
+    private var pendingUpdateUrl: String? = null
+    private var pendingUpdateVersion: String? = null
+    private var pendingUpdateSha: String? = null
+
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -324,6 +332,8 @@ class MainActivity : AppCompatActivity() {
 
         // load webUrl or file:///android_asset/index.html
         webView.loadUrl(webUrl)
+        cleanupOldUpdateApks()
+        checkForUpdate()
 
 //        binding = ActivityMainBinding.inflate(layoutInflater)
 //        setContentView(R.layout.single_main)
@@ -352,6 +362,212 @@ class MainActivity : AppCompatActivity() {
     }
 
 
+
+    // ------------------------------------------------------------------
+    // 自动更新：启动时检查云端版本 -> 弹窗 -> 一键下载 -> 校验 -> 系统安装
+    // ------------------------------------------------------------------
+    private fun currentVersionCode(): Int {
+        return try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            if (Build.VERSION.SDK_INT >= 28) info.longVersionCode.toInt() else info.versionCode
+        } catch (e: Exception) { 0 }
+    }
+
+    private fun updateDownloadDir(): File {
+        val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun cleanupOldUpdateApks() {
+        try {
+            updateDownloadDir().listFiles()?.forEach { f ->
+                if (f.name.startsWith("xianzhu-update-") && f.name.endsWith(".apk")) {
+                    f.delete()
+                }
+            }
+        } catch (e: Exception) { Log.w("XianzhuUpdate", "cleanup failed: " + e.message) }
+    }
+
+    private fun canInstallPackages(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) packageManager.canRequestPackageInstalls() else true
+    }
+
+    private fun checkForUpdate() {
+        Thread {
+            var conn: java.net.HttpURLConnection? = null
+            try {
+                val url = java.net.URL("https://qc9999-xianzhu.ms.show/api/app/version?platform=android")
+                val c = url.openConnection() as java.net.HttpURLConnection
+                conn = c
+                c.connectTimeout = 8000
+                c.readTimeout = 8000
+                c.instanceFollowRedirects = true
+                c.setRequestProperty("Accept", "application/json")
+                c.setRequestProperty("User-Agent", "Xianzhu-Android-Updater")
+                if (c.responseCode != 200) return@Thread
+                val body = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val json = JSONObject(body)
+                val latestCode = json.optInt("versionCode", 0)
+                val latestName = json.optString("versionName", "")
+                val downloadUrl = json.optString("url", "")
+                val sha256 = json.optString("sha256", "")
+                val size = json.optLong("size", 0L)
+                val notes = json.optString("notes", "")
+                if (latestCode > currentVersionCode() && downloadUrl.isNotEmpty()) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) showUpdateDialog(latestName, downloadUrl, sha256, size, notes)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("XianzhuUpdate", "check failed: " + e.message)
+            } finally {
+                try { conn?.disconnect() } catch (e: Exception) {}
+            }
+        }.start()
+    }
+
+    private fun showUpdateDialog(versionName: String, url: String, sha256: String, size: Long, notes: String) {
+        val sb = StringBuilder()
+        sb.append("发现新版本 v").append(versionName)
+        if (size > 0) sb.append("（").append(String.format("%.1f MB", size / 1048576.0)).append("）")
+        sb.append("\n\n")
+        if (notes.isNotEmpty()) sb.append(notes).append("\n\n")
+        sb.append("点击「一键更新」下载新安装包并打开系统安装界面；安装新版本会覆盖替换原应用，旧安装包会自动清理。")
+        updateDialog?.dismiss()
+        updateDialog = android.app.AlertDialog.Builder(this)
+            .setTitle("弦柱 · 发现更新")
+            .setMessage(sb.toString())
+            .setPositiveButton("一键更新") { _, _ -> startUpdate(url, versionName, sha256) }
+            .setNegativeButton("以后再说", null)
+            .show()
+    }
+
+    private fun startUpdate(url: String, versionName: String, sha256: String) {
+        if (!canInstallPackages()) {
+            pendingUpdateUrl = url
+            pendingUpdateVersion = versionName
+            pendingUpdateSha = sha256
+            Toast.makeText(this, "请在接下来的设置中允许「弦柱」安装未知应用，返回后将自动继续", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + packageName)))
+            } catch (e: Exception) {
+                pendingUpdateUrl = null
+                pendingUpdateVersion = null
+                pendingUpdateSha = null
+                Toast.makeText(this, "无法打开安装权限设置：" + e.message, Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        downloadAndInstallUpdate(url, versionName, sha256)
+    }
+
+    private fun checksumSha256(file: File): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(65536)
+            while (true) {
+                val r = input.read(buf)
+                if (r <= 0) break
+                md.update(buf, 0, r)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun downloadAndInstallUpdate(url: String, versionName: String, sha256: String) {
+        val dir = updateDownloadDir()
+        dir.listFiles()?.forEach { f ->
+            if (f.name.startsWith("xianzhu-update-") && f.name.endsWith(".apk")) f.delete()
+        }
+        val safeVer = versionName.replace(Regex("[^0-9A-Za-z._-]"), "_")
+        val outFile = File(dir, "xianzhu-update-" + safeVer + ".apk")
+        updateProgress?.dismiss()
+        val progress = android.app.ProgressDialog(this)
+        progress.setTitle("正在下载更新")
+        progress.setMessage("准备下载…")
+        progress.setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL)
+        progress.setMax(100)
+        progress.setCancelable(false)
+        progress.setCanceledOnTouchOutside(false)
+        progress.show()
+        updateProgress = progress
+        Thread {
+            var conn: java.net.HttpURLConnection? = null
+            var success = false
+            try {
+                val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                conn = c
+                c.connectTimeout = 15000
+                c.readTimeout = 30000
+                c.instanceFollowRedirects = true
+                c.setRequestProperty("Accept", "*/*")
+                c.setRequestProperty("User-Agent", "Xianzhu-Android-Updater")
+                if (c.responseCode != 200) throw Exception("HTTP " + c.responseCode)
+                val total = c.contentLengthLong
+                var done = 0L
+                var lastPct = -1
+                c.inputStream.use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            done += read
+                            val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else -1
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                runOnUiThread {
+                                    if (!isFinishing && !isDestroyed) {
+                                        progress.setProgress(if (pct >= 0) pct else 0)
+                                        progress.setMessage(if (total > 0) "$pct%" else "${done / 1024} KB")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (sha256.isNotEmpty() && checksumSha256(outFile) != sha256.lowercase()) {
+                    throw Exception("安装包校验失败，请稍后重试")
+                }
+                success = true
+            } catch (e: Exception) {
+                Log.w("XianzhuUpdate", "download failed: " + e.message)
+                runOnUiThread {
+                    try { progress.dismiss() } catch (ex: Exception) {}
+                    Toast.makeText(this, "更新下载失败：" + e.message, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                try { conn?.disconnect() } catch (e: Exception) {}
+            }
+            if (success) {
+                runOnUiThread {
+                    try { progress.dismiss() } catch (ex: Exception) {}
+                    installApk(outFile)
+                }
+            } else {
+                try { if (outFile.exists()) outFile.delete() } catch (e: Exception) {}
+            }
+        }.start()
+    }
+
+    private fun installApk(file: File) {
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, packageName + ".fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            Toast.makeText(this, "下载完成，请在系统安装界面点击「安装」", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Log.w("XianzhuUpdate", "install failed: " + e.message)
+            Toast.makeText(this, "无法启动安装：" + e.message, Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         webView.onPause()
@@ -366,6 +582,16 @@ class MainActivity : AppCompatActivity() {
         webView.onResume()
         // 恢复 WebView 的定时器
         webView.resumeTimers()
+        // 从“允许安装未知应用”设置页返回后继续更新
+        val pu = pendingUpdateUrl
+        if (pu != null && canInstallPackages()) {
+            val pv = pendingUpdateVersion ?: "latest"
+            val ps = pendingUpdateSha ?: ""
+            pendingUpdateUrl = null
+            pendingUpdateVersion = null
+            pendingUpdateSha = null
+            downloadAndInstallUpdate(pu, pv, ps)
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
