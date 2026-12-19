@@ -257,6 +257,11 @@ const upAppIdVersion = async (id, version) => {
         `versionName = "${version}"`
     )
 
+    // Replace the versionCode (semver -> integer, e.g. 1.0.2 -> 10002)
+    const verParts = String(version).split('.').map(x => parseInt(x, 10) || 0)
+    const verCode = verParts[0] * 10000 + (verParts[1] || 0) * 100 + (verParts[2] || 0)
+    content = content.replace(/versionCode = \d+/, `versionCode = ${verCode}`)
+
     // Write back only if changes were made
     await fs.writeFile(gradlePath, content)
     console.log(`✅ Updated Id: ${id} and version: ${version}`)
