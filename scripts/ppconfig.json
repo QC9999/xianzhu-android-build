@@ -176,7 +176,7 @@
     "android": {
         "name": "Xianzhu",
         "showName": "弦柱",
-        "version": "1.0.2",
+        "version": "1.0.3",
         "webUrl": "https://www.modelscope.cn/studios/QC9999/xianzhu?mode=full",
         "id": "com.qc9999.xianzhu",
         "icon": "./app-icon.png",
@@ -186,7 +186,7 @@
         "copyTo": "./app/src/main/res",
         "androidResDir": "./app/src/main/res",
         "desc": "弦柱 · 个人免费听歌应用",
-        "pubBody": "弦柱 v1.0.2：新增启动检查云端更新、弹窗一键更新、下载校验、系统覆盖安装与旧安装包自动清理",
+        "pubBody": "弦柱 v1.0.3：新增上次听歌进度/播放列表恢复；搜索结果点歌改为加入我的播放列表；重新打开自动剔除未加入喜欢的临时歌曲。",
         "isHtml": true,
         "debug": false,
         "safeArea": "all"
