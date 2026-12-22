@@ -23,4 +23,19 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#121216;fon
   setTimeout(hide, 7000);
 })();
 </script>
+<script>
+(function(){
+  window.__xzMediaCommand = function(cmd){
+    try { var f=document.getElementById('app'); if(f && f.contentWindow) f.contentWindow.postMessage({source:'xianzhu-native',type:'media-command',command:String(cmd||'')}, '*'); } catch(e) {}
+  };
+  window.addEventListener('message', function(e){
+    var d=e.data; if(!d || d.source!=='xianzhu-app' || d.type!=='media-state') return;
+    try {
+      if(window.JsBridge && window.JsBridge.setPlaybackState){
+        window.JsBridge.setPlaybackState(!!d.playing, String(d.title||''), String(d.artist||''), Number(d.durationMs||0), Number(d.positionMs||0), !!d.canPrev, !!d.canNext);
+      }
+    } catch(err) {}
+  });
+})();
+</script>
 </body></html>
