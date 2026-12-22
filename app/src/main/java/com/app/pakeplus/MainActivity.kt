@@ -257,6 +257,12 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             // setSupportMultipleWindows(true)
         }
+        // 关键：切到其他 App 时不让 WebView 渲染进程降优先级（默认 waive），否则音频会卡顿
+        if (Build.VERSION.SDK_INT >= 26) {
+            try {
+                webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            } catch (e: Exception) { Log.w("XianzhuMedia", "setRendererPriorityPolicy failed: " + e.message) }
+        }
         webView
         // set user agent
         if (userAgent.isNotEmpty()) {
