@@ -8,24 +8,20 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.wifi.WifiManager
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 
 /**
  * 常驻后台播放服务：
  *  - 通知栏控制条从 App 启动后一直保留（播放/暂停/停止都不消失），只有退出 App 才移除
- *  - 播放时持有 PARTIAL_WAKE_LOCK，黑屏后 JS 的 ended 事件仍能触发自动下一首
- *  - 主动申请 AUDIOFOCUS_GAIN；被其他有声音软件抢焦点时不放弃播放，通知网页继续播放/自动恢复
+ *  - 播放时持有 PARTIAL_WAKE_LOCK + WiFi 低延迟锁，黑屏/切其他 App 时降低音频卡顿
+ *  - 不主动申请音频焦点：焦点交给 WebView 自己管理，避免与网页音频互相抢焦点导致一停一放
  */
 class PlaybackService : Service() {
 
@@ -48,9 +44,7 @@ class PlaybackService : Service() {
 
     private var mediaSession: MediaSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var audioManager: AudioManager? = null
-    private var audioFocusRequest: AudioFocusRequest? = null
-    private val focusHandler = Handler(Looper.getMainLooper())
+    private var wifiLock: WifiManager.WifiLock? = null
     private var isPlaying: Boolean = false
     private var title: String = "弦柱"
     private var artist: String = ""
@@ -58,34 +52,6 @@ class PlaybackService : Service() {
     private var positionMs: Long = 0L
     private var canPrev: Boolean = false
     private var canNext: Boolean = false
-
-    private val focusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        if (!isPlaying) return@OnAudioFocusChangeListener
-        when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                // 其他有声音软件抢焦点时不停播：稍后重新申请焦点并通知网页保持/恢复播放
-                focusHandler.removeCallbacksAndMessages(null)
-                focusHandler.postDelayed({
-                    if (isPlaying) {
-                        requestAudioFocusInternal()
-                        sendControl("resume-if-playing")
-                        focusHandler.postDelayed({
-                            if (isPlaying) {
-                                requestAudioFocusInternal()
-                                sendControl("resume-if-playing")
-                            }
-                        }, 700)
-                    }
-                }, 250)
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                if (isPlaying) sendControl("resume-if-playing")
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                if (isPlaying) sendControl("resume-if-playing")
-            }
-        }
-    }
 
     override fun onCreate() {
         super.onCreate()
@@ -136,9 +102,7 @@ class PlaybackService : Service() {
             ACTION_UPDATE -> handleUpdate(intent)
             ACTION_BUTTON -> {
                 val cmd = intent.getStringExtra(EXTRA_CMD) ?: ""
-                if (cmd.isNotEmpty()) {
-                    sendControl(cmd)
-                }
+                if (cmd.isNotEmpty()) sendControl(cmd)
             }
         }
         return START_NOT_STICKY
@@ -169,10 +133,10 @@ class PlaybackService : Service() {
         showForeground()
         if (isPlaying) {
             acquireWakeLock()
-            requestAudioFocusInternal()
+            acquireWifiLock()
         } else {
             releaseWakeLock()
-            abandonAudioFocus()
+            releaseWifiLock()
         }
     }
 
@@ -224,7 +188,7 @@ class PlaybackService : Service() {
             if (artist.isNotBlank()) "$artist · 已暂停，点击播放继续" else "已暂停 · 点击播放继续"
         }
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(if (isPlaying) android.R.drawable.ic_media_play else android.R.drawable.ic_media_play)
+            .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle(title)
             .setContentText(statusText)
             .setContentIntent(contentIntent)
@@ -245,45 +209,6 @@ class PlaybackService : Service() {
         return builder.build()
     }
 
-    private fun requestAudioFocusInternal() {
-        try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            audioManager = am
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (audioFocusRequest == null) {
-                    val attrs = AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                    audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                        .setAudioAttributes(attrs)
-                        .setAcceptsDelayedFocusGain(false)
-                        .setWillPauseWhenDucked(false)
-                        .setOnAudioFocusChangeListener(focusListener, focusHandler)
-                        .build()
-                }
-                audioFocusRequest?.let { am.requestAudioFocus(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                am.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
-            }
-        } catch (e: Exception) {
-        }
-    }
-
-    private fun abandonAudioFocus() {
-        try {
-            val am = audioManager ?: return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                am.abandonAudioFocus(focusListener)
-            }
-        } catch (e: Exception) {
-        }
-    }
-
     private fun acquireWakeLock() {
         try {
             if (wakeLock == null) {
@@ -292,9 +217,7 @@ class PlaybackService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            if (wakeLock?.isHeld != true) {
-                wakeLock?.acquire(6 * 60 * 60 * 1000L)
-            }
+            if (wakeLock?.isHeld != true) wakeLock?.acquire(6 * 60 * 60 * 1000L)
         } catch (e: Exception) {
         }
     }
@@ -306,17 +229,35 @@ class PlaybackService : Service() {
         }
     }
 
+    private fun acquireWifiLock() {
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                wifiLock = wm.createWifiLock(mode, "Xianzhu:PlaybackWifiLock").apply { setReferenceCounted(false) }
+            }
+            if (wifiLock?.isHeld != true) wifiLock?.acquire()
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (e: Exception) {
+        }
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         releaseWakeLock()
-        abandonAudioFocus()
+        releaseWifiLock()
         stopSelf()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         releaseWakeLock()
-        abandonAudioFocus()
-        focusHandler.removeCallbacksAndMessages(null)
+        releaseWifiLock()
         try { mediaSession?.isActive = false; mediaSession?.release() } catch (e: Exception) {}
         mediaSession = null
         super.onDestroy()
