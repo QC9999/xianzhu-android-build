@@ -176,7 +176,7 @@
     "android": {
         "name": "Xianzhu",
         "showName": "弦柱",
-        "version": "1.1.1",
+        "version": "1.1.2",
         "webUrl": "https://www.modelscope.cn/studios/QC9999/xianzhu?mode=full",
         "id": "com.qc9999.xianzhu",
         "icon": "./app-icon.png",
@@ -186,7 +186,7 @@
         "copyTo": "./app/src/main/res",
         "androidResDir": "./app/src/main/res",
         "desc": "弦柱 · 个人免费听歌应用",
-        "pubBody": "弦柱 v1.1.1：常驻通知栏播放控制（暂停/停止后也不消失，随时可播放/暂停/上一首/下一首/停止）；修复切后台/熄屏亮屏卡顿；打开其他有声音软件时继续同时播放直到手动停止。",
+        "pubBody": "弦柱 v1.1.2：修复打开其他应用时一停一放（移除原生服务与网页争抢音频焦点）；设置 WebView 后台渲染进程最高优先级 + WiFi 低延迟锁，减少使用其他应用/黑屏播放卡顿；通知栏常驻控制；歌词句点播放；喜欢去重与取消修复。",
         "isHtml": true,
         "debug": false,
         "safeArea": "all"
