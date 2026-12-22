@@ -4,7 +4,9 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.IntentFilter
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -105,6 +107,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingUpdateUrl: String? = null
     private var pendingUpdateVersion: String? = null
     private var pendingUpdateSha: String? = null
+    private var mediaControlReceiver: BroadcastReceiver? = null
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -270,6 +273,8 @@ class MainActivity : AppCompatActivity() {
 
         // 为 blob: 链接下载注入 JS 接口
         webView.addJavascriptInterface(JsInterface(this), "JsBridge")
+        registerMediaControlReceiver()
+        requestNotificationPermissionIfNeeded()
 
         // inject js
         webView.webViewClient = MyWebViewClient(debug)
@@ -568,13 +573,49 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+
+    // ------------------------------------------------------------------
+    // 后台播放 / 通知栏控制 / 音频焦点
+    // ------------------------------------------------------------------
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2001)
+                }
+            } catch (e: Exception) { Log.w("XianzhuMedia", "request notification permission failed: " + e.message) }
+        }
+    }
+
+    private fun registerMediaControlReceiver() {
+        if (mediaControlReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val cmd = intent?.getStringExtra(PlaybackService.EXTRA_CMD) ?: return
+                runOnUiThread {
+                    try {
+                        if (::webView.isInitialized) {
+                            val js = "window.__xzMediaCommand && window.__xzMediaCommand(" + JSONObject.quote(cmd) + ");"
+                            webView.evaluateJavascript(js, null)
+                        }
+                    } catch (e: Exception) { Log.w("XianzhuMedia", "forward media command failed: " + e.message) }
+                }
+            }
+        }
+        mediaControlReceiver = receiver
+        try {
+            val filter = IntentFilter(PlaybackService.ACTION_CONTROL)
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        } catch (e: Exception) {
+            mediaControlReceiver = null
+            Log.w("XianzhuMedia", "register media receiver failed: " + e.message)
+        }
+    }
+
     override fun onPause() {
         super.onPause()
-        webView.onPause()
-        // 如果正在全屏播放视频，暂停播放
-        if (customView != null) {
-            webView.pauseTimers()
-        }
+        // 不调用 webView.onPause() / pauseTimers()：切到别的 App 或黑屏时保持 WebView 音频与 JS 事件运行，
+        // 由前台 PlaybackService + WakeLock 保证后台播放不卡顿、播完自动切下一首。
     }
 
     override fun onResume() {
@@ -607,6 +648,9 @@ class MainActivity : AppCompatActivity() {
         if (customView != null) {
             hideCustomView()
         }
+        try { mediaControlReceiver?.let { unregisterReceiver(it) } } catch (e: Exception) {}
+        mediaControlReceiver = null
+        try { stopService(Intent(this, PlaybackService::class.java)) } catch (e: Exception) {}
         webView.destroy()
         super.onDestroy()
     }
@@ -813,6 +857,31 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun isApp(): Boolean {
             return true
+        }
+
+        // 网页播放状态同步给原生：驱动通知栏控制条、前台服务与黑屏保活
+        @JavascriptInterface
+        fun setPlaybackState(playing: Boolean, title: String?, artist: String?, durationMs: Long, positionMs: Long, canPrev: Boolean, canNext: Boolean) {
+            try {
+                val intent = Intent(context, PlaybackService::class.java).setAction(PlaybackService.ACTION_UPDATE).apply {
+                    putExtra(PlaybackService.EXTRA_PLAYING, playing)
+                    putExtra(PlaybackService.EXTRA_TITLE, title ?: "弦柱")
+                    putExtra(PlaybackService.EXTRA_ARTIST, artist ?: "")
+                    putExtra(PlaybackService.EXTRA_DURATION, durationMs)
+                    putExtra(PlaybackService.EXTRA_POSITION, positionMs)
+                    putExtra(PlaybackService.EXTRA_CAN_PREV, canPrev)
+                    putExtra(PlaybackService.EXTRA_CAN_NEXT, canNext)
+                }
+                if (playing) {
+                    ContextCompat.startForegroundService(context, intent)
+                } else {
+                    try { context.startService(intent) } catch (e: Exception) {
+                        try { context.stopService(Intent(context, PlaybackService::class.java)) } catch (ex: Exception) {}
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("XianzhuMedia", "setPlaybackState failed: " + e.message)
+            }
         }
     }
 
