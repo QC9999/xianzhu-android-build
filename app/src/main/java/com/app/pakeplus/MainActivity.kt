@@ -275,6 +275,10 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(JsInterface(this), "JsBridge")
         registerMediaControlReceiver()
         requestNotificationPermissionIfNeeded()
+        // 启动常驻通知栏（暂停/停止也保留，方便随时开关）
+        try {
+            ContextCompat.startForegroundService(this, Intent(this, PlaybackService::class.java).setAction(PlaybackService.ACTION_ENSURE))
+        } catch (e: Exception) { Log.w("XianzhuMedia", "ensure playback service failed: " + e.message) }
 
         // inject js
         webView.webViewClient = MyWebViewClient(debug)
@@ -620,9 +624,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        webView.onResume()
-        // 恢复 WebView 的定时器
-        webView.resumeTimers()
+        // 不再调用 webView.onResume()/resumeTimers()：WebView 从未被 onPause，反复 resume 会在亮屏时造成卡顿
         // 从“允许安装未知应用”设置页返回后继续更新
         val pu = pendingUpdateUrl
         if (pu != null && canInstallPackages()) {
@@ -872,13 +874,8 @@ class MainActivity : AppCompatActivity() {
                     putExtra(PlaybackService.EXTRA_CAN_PREV, canPrev)
                     putExtra(PlaybackService.EXTRA_CAN_NEXT, canNext)
                 }
-                if (playing) {
-                    ContextCompat.startForegroundService(context, intent)
-                } else {
-                    try { context.startService(intent) } catch (e: Exception) {
-                        try { context.stopService(Intent(context, PlaybackService::class.java)) } catch (ex: Exception) {}
-                    }
-                }
+                // 无论播放/暂停/停止都更新常驻通知；服务保持运行直到 App 被关闭
+                ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {
                 Log.w("XianzhuMedia", "setPlaybackState failed: " + e.message)
             }
